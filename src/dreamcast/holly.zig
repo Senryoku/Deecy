@@ -307,7 +307,7 @@ pub const SCALER_CTL = packed struct(u32) {
     }
 
     pub fn get_y_scale_factor(self: @This()) f32 {
-        return @as(f32, @floatFromInt(self.vertical_scale_factor)) / 1024.0;
+        return 1024.0 / @as(f32, @floatFromInt(self.vertical_scale_factor));
     }
 };
 

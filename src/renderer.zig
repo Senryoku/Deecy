@@ -745,6 +745,10 @@ pub const Renderer = struct {
     vo_starty: HollyModule.VO_STARTY = undefined,
     palette_bgra: []u32,
 
+    /// Hackish scaler implementation.
+    /// Integer scale factors (~x1, 2x) are rendered directly to the output resolution, non-integer are stretched to the output resolution using this factor.
+    output_vertical_scale_factor: f32 = 1.0,
+
     // Some memory to avoid repeated allocations accross frames.
     vertices: std.ArrayList(Vertex),
     strips_metadata: std.ArrayList(StripMetadata),
@@ -1768,19 +1772,23 @@ pub const Renderer = struct {
         const ta_glob_tile_clip = gpu.read_register(HollyModule.TA_GLOB_TILE_CLIP, .TA_GLOB_TILE_CLIP);
         const ta_clip = ta_glob_tile_clip.pixel_size();
 
-        // NOTE: The scaler isn't currently emulated, only the global_clip is adjusted.
-        //       Rendering should be done as it is currently, but then filtered and scaled up/down.
-        //         - Horizontal: Always scaled down by a factor of 2 (blend 2 neighboring pixels).
+        // NOTE: Scaler operation:
+        //         - Horizontal: When enabled, scaled down by a factor of 2 (blend 2 neighboring pixels).
         //         - Vertical: Any value over 0x0400 (scaling down) enable Y filtering (blends 3 scanlines),
         //                     then scaled by value / 0x0400.
+        //       Most of the time, vertical scale factor is 0x0400 for normal operation or 0x0800 for "flicker-free interlace mode type B", but fractional scaling is valid.
+        //
+        //       Right now support is messy:
+        //         Interger scaling (Horizontal enabled, or Vertical = 0x0800) renders directly to full resolution, adjusting the global_clip. This isn't accurate, but well tested.
+        //         Fractional vertical scaling is done at the blitting stage (which is actually more accurate).
+        self.output_vertical_scale_factor = 1.0;
         const scale_x: u16 = if (self.write_back_parameters.scaler_ctl.horizontal_scaling_enable) 2 else 1;
         const scale_y: u16 = switch (self.write_back_parameters.scaler_ctl.vertical_scale_factor) {
-            // NOTE: Technically, this is a floating point number, but I expect only 0x0400 for normal operation or 0x0800 for "flicker-free interlace mode type B".
-            //       I'm afraid of rounding errors, keeping everything integer is simpler for now, we'll see if full support is needed later on.
             0x0400, 0x401 => 1,
             0x0800 => 2,
-            else => sy: {
-                if (Once(@src())) log.warn("Unusual vertical factor: {x}.", .{self.write_back_parameters.scaler_ctl.vertical_scale_factor});
+            else => sy: { // Fractional scaling.
+                self.output_vertical_scale_factor = self.scale()[1];
+                if (Once(@src())) log.warn("Unusual vertical factor: {x}, {d}.", .{ self.write_back_parameters.scaler_ctl.vertical_scale_factor, self.output_vertical_scale_factor });
                 break :sy 1;
             },
         };
@@ -1805,7 +1813,7 @@ pub const Renderer = struct {
             };
             if (self.write_back_parameters.video_out_ctrl.pixel_double) self.output_resolution.width /= 2;
             if (self.fb_r_ctrl.line_double) self.output_resolution.height /= 2;
-            // FIXME: Because scaling isn't implemented (scaling up/down after rendering), output_resolution must be scaled as well.
+            // NOTE: Integer scaling is implemented by adjusting output_resolution instead of scaling at the blitting stage.
             self.output_resolution.width *= scale_x;
             // Ignore "Flicker-free Interlacing" type B (e.g. Mr Driller)
             if (!(self.write_back_parameters.scaler_ctl.interlace and self.write_back_parameters.scaler_ctl.vertical_scale_factor == 0x0800))
@@ -3928,6 +3936,7 @@ pub const Renderer = struct {
         const th: f32 = @floatFromInt(height);
         const ias = iw / ih;
         const tas = tw / th;
+        const v = 1.0 / self.output_vertical_scale_factor;
         const actual_dm = if (self.config.display_mode == .Center and (tw < iw or th < ih))
             .Fit
         else
@@ -3937,28 +3946,28 @@ pub const Renderer = struct {
                 // x    y     u    v
                 -@min(1.0, iw / tw), @min(1.0, ih / th),  0.0, 0.0,
                 @min(1.0, iw / tw),  @min(1.0, ih / th),  1.0, 0.0,
-                @min(1.0, iw / tw),  -@min(1.0, ih / th), 1.0, 1.0,
-                -@min(1.0, iw / tw), -@min(1.0, ih / th), 0.0, 1.0,
+                @min(1.0, iw / tw),  -@min(1.0, ih / th), 1.0, v,
+                -@min(1.0, iw / tw), -@min(1.0, ih / th), 0.0, v,
             },
             .Fit => if (tas < ias) [_]f32{
                 // x    y     u    v
                 -1.0, tas / ias,  0.0, 0.0,
                 1.0,  tas / ias,  1.0, 0.0,
-                1.0,  -tas / ias, 1.0, 1.0,
-                -1.0, -tas / ias, 0.0, 1.0,
+                1.0,  -tas / ias, 1.0, v,
+                -1.0, -tas / ias, 0.0, v,
             } else [_]f32{
                 // x    y     u    v
                 -ias / tas, 1.0,  0.0, 0.0,
                 ias / tas,  1.0,  1.0, 0.0,
-                ias / tas,  -1.0, 1.0, 1.0,
-                -ias / tas, -1.0, 0.0, 1.0,
+                ias / tas,  -1.0, 1.0, v,
+                -ias / tas, -1.0, 0.0, v,
             },
             .Stretch => [_]f32{
                 // x    y     u    v
                 -1.0, 1.0,  0.0, 0.0,
                 1.0,  1.0,  1.0, 0.0,
-                1.0,  -1.0, 1.0, 1.0,
-                -1.0, -1.0, 0.0, 1.0,
+                1.0,  -1.0, 1.0, v,
+                -1.0, -1.0, 0.0, v,
             },
         };
         const ps = self.pixel_shifts();

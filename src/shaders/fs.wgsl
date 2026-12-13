@@ -43,10 +43,6 @@ fn main(
     var output: FragmentOutput;
     output.area0 = final_color.area0;
     output.area1 = final_color.area1;
-    if Opaque {
-        output.area0.a = 1.0;
-        output.area1.a = 1.0;
-    }
 
     return output;
 }
